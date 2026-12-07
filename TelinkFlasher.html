@@ -16,7 +16,9 @@
         //Firmware values
         var firmwareArray = "",
             startTime = 0,
-            blockCount = 0;
+            blockCount = 0,
+            fwname = "",
+            fsignota = ""; // signature file appended to OTA (required by stock 2.1.1_0159)
         //Connection values
         var state = 0,
             connectTrys = 0;
@@ -194,17 +196,31 @@
                         enc_10.addEventListener('characteristicvaluechanged', event => {
                             var value = bytesToHex(event.target.value.buffer);
                             addClog("Enc_10: " + value);
-                            if (value == "12000000") {
-                                addLog("Activation Failed!");
-                            } else if (value == "11000000") {
+                            if (value == "11000000") { // REG_SUCCESS
                                 addLog("Activation successfull");
                                 sendLogin();
-                            }
-                            if (value == "23000000") {
-                                addLog("Login Failed!");
-                            } else if (value == "21000000") {
+                            } else if (value == "12000000") { // REG_FAILED
+                                addLog("Activation Failed!");
+                            } else if (value == "13000000") { // REG_VERIFY_SUCC
+                                addLog("Registration verify successful");
+                            } else if (value == "14000000") { // REG_VERIFY_FAIL
+                                addLog("Registration verify failed!");
+                            } else if (value == "21000000") { // LOG_SUCCESS
                                 is_logged_in = true;
                                 addLog("Login successfull");
+                            } else if (value == "22000000") { // LOG_INVALID_LTMK
+                                addLog("Login invalid LMTK!");
+                            } else if (value == "23000000") { // LOG_FAILED
+                                addLog("Login Failed!");
+                            } else if (value == "e0000000") { // ERR_NOT_REGISTERED
+                                addLog("Not registered!");
+                            } else if (value == "e1000000") { // ERR_REGISTERED
+                                addLog("Error Registered!");
+                            } else if (value == "e2000000") { // ERR_REPEAT_LOGIN
+                                is_logged_in = true;
+                                addLog("Repeat login!");
+                            } else if (value == "e3000000") { // ERR_INVALID_OOB
+                                addLog("Error: Invalid OOB!");
                             }
                         });
                     }).then(characteristic => {
@@ -213,7 +229,16 @@
                                 var value = bytesToHex(event.target.value.buffer);
                                 addClog("Enc_19: " + value);
 
-                                if (mode_activation == 1) {
+                                if (value.substring(0, 6) == "000004") {
+                                    // Framed-data flow control used by newer stock firmware (2.1.1_0159)
+                                    if (value.substring(6, 8) == "00") {
+                                        mainCharSend("00000500" + value.substring(8), enc_19).catch(function (err) { updateFail(err); });
+                                    } else if (value.substring(6, 8) == "01") {
+                                        mainCharSend("00000501" + value.substring(8), enc_19).then(function (character) {
+                                            setTimeout(sendLogin, 250);
+                                        }).catch(function (err) { updateFail(err); });
+                                    }
+                                } else if (mode_activation == 1) {
                                     if (value == "000000000100") {
                                         is_activated = false;
                                         mainCharSend("00000101", enc_19);
@@ -300,15 +325,37 @@
                                         state = 1;
                                         mainCharSend("0100" + mi_random_key, enc_19);
                                     } else if ((state == 1) && (value == "0000000d0100")) {
+                                        // Old login framing
                                         state = 2;
                                         mainCharSend("00000101", enc_19);
+                                    } else if ((state == 1) && (value.substring(0, 8) == "0000020d")) {
+                                        // New login framing (stock 2.1.1_0159): random is delivered inline
+                                        state = 12;
+                                        mi_random_key_recv = value.substring(8);
+                                        do_login_generate();
+                                        mainCharSend("00000300", enc_19);
                                     } else if ((state == 2) && value.substring(0, 4) == "0100") {
                                         state = 3;
                                         mi_random_key_recv = value.substring(4);
                                         do_login_generate();
+                                        mainCharSend("00000100", enc_19);
                                     } else if ((state == 3) && (value == "0000000c0200")) {
                                         state = 4;
                                         mainCharSend("00000101", enc_19);
+                                    } else if ((state == 12) && (value.substring(0, 8) == "0000020c")) {
+                                        // New framing: device info delivered inline
+                                        state = 13;
+                                        mi_device_info_recv = value.substring(8);
+                                        mainCharSend("00000300", enc_19).then(function (character) {
+                                            if (expected_device_infos == mi_device_info_recv) {
+                                                addLog("Received device infos are correct");
+                                                mainCharSend("0000000a0100", enc_19);
+                                            } else {
+                                                addLog("Received device infos are not correct");
+                                                state = 0;
+                                                mainCharSend("00000100", enc_19);
+                                            }
+                                        }).catch(function (err) { updateFail(err); });
                                     } else if ((state == 4) && value.substring(0, 4) == "0100") {
                                         state = 5;
                                         mi_device_info_recv = value.substring(4);
@@ -329,14 +376,23 @@
                                         }).catch(function (err) {
                                             updateFail(err);
                                         });
+                                    } else if ((state == 13) && (value == "00000101")) {
+                                        state = 14;
+                                        mainCharSend("0100" + mi_device_info_send, enc_19);
+                                    } else if ((state == 14) && (value == "00000100")) {
+                                        state = 0;
+                                        addClog("Waiting for terminating code ...");
                                     }
                                 }
                             });
                             addLog("Connected");
-                            if (fw_version_value == "2.1.1_0159")
-                                setStatus('Connected, the current Firmware needs you to supply the Mi Token and Bind key and do a Login to flash the Exploit Firmware!!!<br><p style="color: red;">ATTENTION Make sure to flash this <a href="https://github.com/atc1441/ATC_MiThermometer/blob/master/Stock_fw_2.1.1_0159.bin">2.1.1_0159</a> firmware before flashing the exploit.<br>There are different stock firmware versions even with the same numbering!</p>');
-                            else
-                                setStatus("Connected, you can now Do the Activation to either get the Token or flash a new Firmware")
+                            if (fw_version_value == "2.1.1_0159") {
+                                fsignota = "sign_2.1.1_0159c.bin";
+                                setStatus('Connected. Firmware <b>2.1.1_0159</b> requires the Xiaomi Mi keys. Enter "Device known id", "Mi Token" and "Mi Bind Key" (obtain them with the <a href="https://github.com/PiotrMachowski/Xiaomi-cloud-tokens-extractor" target="_blank">Xiaomi-cloud-tokens-extractor</a>) and press "Do via Login". After a successful login you can select any <a href="https://github.com/pvvx/ATC_MiThermometer/tree/master/bin" target="_blank">ATC firmware</a> and flash it directly &ndash; the required signature file is appended automatically. <a href="https://github.com/pvvx/ATC_MiThermometer/issues/602" target="_blank">Help</a>.');
+                            } else {
+                                fsignota = "";
+                                setStatus("Connected, you can now Do the Activation to either get the Token or flash a new Firmware");
+                            }
                         });
                     });
                 }).catch(handleError);
@@ -513,27 +569,183 @@
             return str;
         }
 
+        function hex(number, len) {
+            var str = (number.toString(16)).toUpperCase();
+            while (str.length < len) str = '0' + str;
+            return str;
+        }
+
+        function dump(ar, len) {
+            var s = '';
+            for (var i = 0; i < len; i++) s += hex(ar[i], 2);
+            return s;
+        }
+
+        var crc32 = (function () {
+            var table = new Uint32Array(256);
+            for (var i = 256; i--;) {
+                var tmp = i;
+                for (var k = 8; k--;) {
+                    tmp = tmp & 1 ? 0xEDB88320 ^ tmp >>> 1 : tmp >>> 1;
+                }
+                table[i] = tmp;
+            }
+            return function (data) {
+                var crc = -1;
+                var l = data.length;
+                for (var i = 0; i < l; i++) {
+                    crc = crc >>> 8 ^ table[crc & 255 ^ data[i]];
+                }
+                return (crc >>> 0);
+            };
+        })();
+
+        // Validate a Telink OTA .bin. Returns "ok", "sign" (firmware already carries
+        // its own signature block) or an error string.
+        function testOTAFirmware(data) {
+            var fsize = data.byteLength;
+            addClog("File size = 0x" + fsize.toString(16));
+            if (fsize < 1024)
+                return "Wrong binary Telink OTA firmware size!";
+            var head = new DataView(data, 0, 0x40);
+            if (head.getUint32(0x08, true) != 0x544c4e4b) {
+                return "Incorrect head in Telink OTA binary firmware";
+            }
+            var hsize = head.getUint32(0x18, true);
+            addClog("Size in head = 0x" + hsize.toString(16));
+            if ((hsize > fsize) || ((hsize & 0x0f) != 4)) {
+                return "Invalid size pointer in Telink OTA binary firmware!";
+            }
+            var fcrc = new Uint32Array(2);
+            fcrc[0] = crc32(new Uint8Array(data.slice(0, hsize - 4)));
+            fcrc[1] = new DataView(data, hsize - 4, 4).getUint32(0, true);
+            addClog("File CRC = 0x" + fcrc[1].toString(16) + ", Check CRC = 0x" + fcrc[0].toString(16));
+            if (fcrc[0] != fcrc[1]) {
+                return "Incorrect CRC in Telink OTA binary firmware!";
+            }
+            if ((hsize < fsize) && (fsize - hsize > 1024)) {
+                if (bytesToHex(data.slice(hsize, hsize + 12)) == "000000004d49ef54464f5441")
+                    return "sign";
+            }
+            return "ok";
+        }
+
+        // Append the signature file (algorithm ported from pvvx TelinkMiFlasher).
+        // Stock 2.1.1_0159 only accepts a signed OTA image; this merges the
+        // precomputed signature + CRC patch table onto the loaded firmware.
+        function getSignFile(data, filename) {
+            if (data == null) {
+                addLog("Could not load signature file '" + filename + "'!");
+                blockCount = 0;
+                firmwareArray = "";
+                return;
+            }
+            addLog("Add signature file.");
+            addClog("AddFile: " + filename);
+            var fwsize = firmwareArray.length / 2;
+            var cdata = new Uint8Array(data);
+            var cl = cdata[0] | (cdata[1] << 8);
+            if (cl < 64 || cl > cdata.byteLength) {
+                addLog("Invalid signature file!");
+                blockCount = 0;
+                firmwareArray = "";
+                return;
+            }
+            var crc = crc32(new Uint8Array(data.slice(0, cl)));
+            cdata[0x14] = fwsize & 0xff; cdata[0x15] = (fwsize >> 8) & 0xff;
+            cdata[0x16] = (fwsize >> 16) & 0xff; cdata[0x17] = (fwsize >> 24) & 0xff;
+            firmwareArray += "00000000";
+            firmwareArray += bytesToHex(cdata.slice(4, cl));
+            if (cl < cdata.byteLength) {
+                var x = cdata[cl] | (cdata[cl + 1] << 8);
+                cl += 2;
+                var xdata = new Uint8Array((crc ^ x) & 0xffff);
+                crc &= 0xffff0000; crc |= x;
+                xdata.fill(0xff);
+                while (cl < cdata.byteLength) {
+                    x = (cdata[cl] | (cdata[cl + 1] << 8));
+                    cl += 2;
+                    var lx = (crc ^ x) & 0xffff;
+                    crc &= 0xffff0000; crc |= x;
+                    x = cdata[cl] | (cdata[cl + 1] << 8) | (cdata[cl + 2] << 16) | (cdata[cl + 3] << 24);
+                    cl += 4;
+                    crc ^= x;
+                    xdata[lx] = crc & 0xff;
+                    xdata[lx + 1] = (crc >> 8) & 0xff;
+                    xdata[lx + 2] = (crc >> 16) & 0xff;
+                    xdata[lx + 3] = (crc >> 24) & 0xff;
+                    crc = x;
+                }
+                firmwareArray += bytesToHex(xdata);
+            }
+            addClog("OTA File size: " + (firmwareArray.length / 2).toString(10) + " bytes");
+            if (firmwareArray.length % 32 !== 0) { // pad last block to 16bytes
+                var padHex = "ffffffffffffffffffffffffffffffff";
+                firmwareArray += padHex.substr(0, 32 - firmwareArray.length % 32);
+            }
+            blockCount = firmwareArray.length / 32;
+            addLog("Count: " + blockCount);
+        }
+
+        // Fetch a file relative to this page (e.g. signfiles/sign_2.1.1_0159c.bin).
+        function ajax_file(filename, fn, rawurl) {
+            if (rawurl === undefined) rawurl = "";
+            var xhr = window.XMLHttpRequest ? new XMLHttpRequest() : null;
+            if (!xhr) { addLog("Your browser does not support AJAX!"); fn(null, filename); return; }
+            xhr.responseType = "arraybuffer";
+            xhr.onreadystatechange = function () {
+                if (xhr.readyState == 4) {
+                    if (xhr.status == 200) fn(xhr.response, filename);
+                    else { addLog('XMLHttpRequest: response ' + xhr.status); fn(null, filename); }
+                    xhr = null;
+                }
+            };
+            xhr.ontimeout = function () { addLog('XMLHttpRequest: timeout'); fn(null, filename); };
+            xhr.onerror = function () { addLog('XMLHttpRequest error!'); fn(null, filename); };
+            xhr.open('GET', rawurl + filename, true);
+            xhr.timeout = 10000;
+            xhr.send();
+        }
+
+        // Validate the selected firmware and, when the connected device is stock
+        // 2.1.1_0159 (fsignota set), append the required signature file.
+        function loadFirmwareData(data, filename, flg) {
+            var s = testOTAFirmware(data);
+            if (s != "ok") {
+                if (s == "sign") {
+                    flg = 1; // image already carries a signature, do not add another
+                } else {
+                    blockCount = 0;
+                    firmwareArray = "";
+                    fwname = "";
+                    addLog(s);
+                    alert(s);
+                    return;
+                }
+            }
+            firmwareArray = bytesToHex(data);
+            fwname = filename;
+            addLog("File was selected, size: " + (firmwareArray.length / 2) + " bytes");
+            if (flg == 0 && fsignota != "") {
+                addLog("Load signature file '" + fsignota + "'...");
+                ajax_file("signfiles/" + fsignota, getSignFile);
+                return;
+            }
+            if (firmwareArray.length % 32 !== 0) { // pad last block to 16bytes
+                var padHex = "ffffffffffffffffffffffffffffffff";
+                firmwareArray += padHex.substr(0, 32 - firmwareArray.length % 32);
+            }
+            blockCount = firmwareArray.length / 32;
+            addLog("Count: " + blockCount);
+        }
+
         window.onload = function () {
             document.querySelector("#file").addEventListener("change", function () {
+                var files = this.files;
                 var reader = new FileReader();
                 reader.onload = function () {
-                    firmwareArray = bytesToHex(this.result);
-                    if (firmwareArray.substring(16, 24) != "4b4e4c54") {
-                        alert("Select file is no telink firmware .bin");
-                        addLog("Select file is no telink firmware .bin");
-                        blockCount = 0;
-                        firmwareArray = "";
-                        return;
-                    }
-                    addLog("File was selected, size: " + firmwareArray.length / 2 + " bytes");
-
-
-                    if (firmwareArray.length % 32 !== 0) { // pad last block to 16bytes
-                        var padHex = "ffffffffffffffffffffffffffffffff";
-                        firmwareArray += padHex.substr(0, 32 - firmwareArray.length % 32);
-                    }
-                    blockCount = firmwareArray.length / 32;
-                    addLog("Count: " + blockCount);
+                    var filename = (files[0] && files[0].name) ? files[0].name : "firmware.bin";
+                    loadFirmwareData(this.result, filename, 0);
                 }
                 if (this.files[0] != null)
                     reader.readAsArrayBuffer(this.files[0]);
@@ -696,7 +908,6 @@
             var derived_key = sjcl.codec.hex.fromBits(sjcl.misc.hkdf(sjcl.codec.hex.toBits(document.getElementById("mi_token").value), 8 * 64, sjcl.codec.hex.toBits(bytesToHex(salt)), "mible-login-info", sjcl.hash["sha256"]));
             expected_device_infos = sjcl.codec.hex.fromBits(new sjcl.misc.hmac(sjcl.codec.hex.toBits(derived_key.substring(0, 32))).mac(sjcl.codec.hex.toBits(bytesToHex(salt1))));
             mi_device_info_send = sjcl.codec.hex.fromBits(new sjcl.misc.hmac(sjcl.codec.hex.toBits(derived_key.substring(32, 64))).mac(sjcl.codec.hex.toBits(bytesToHex(salt))));
-            mainCharSend("00000100", enc_19);
         }
     </script>
     <script>
